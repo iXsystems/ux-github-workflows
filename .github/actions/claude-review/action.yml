@@ -1,0 +1,109 @@
+name: Claude Review (Gitea)
+description: >-
+  The shared Claude review for Gitea, which cannot call
+  .github/workflows/claude-review.yml. Claude Code with gitea-mcp, scored by
+  the same rubric and review/submit-verdict.mjs. GitHub callers use the
+  workflow.
+
+inputs:
+  model:
+    description: 'Model passed to the Claude Code CLI.'
+    required: false
+    default: 'claude-opus-5-5'
+  prompt-file:
+    description: 'Repo-relative path to the caller guidelines. The shared rubric is appended after it.'
+    required: false
+    default: '.claude/review-prompt.md'
+  skip-label:
+    description: 'Pull request label that skips the review and the gate.'
+    required: false
+    default: 'skip-claude'
+  fetch-depth:
+    description: 'Checkout depth. The reviewer reads the diff from gitea-mcp, not the checkout.'
+    required: false
+    default: '10'
+  extra-allowed-tools:
+    description: 'Comma-separated Claude permission rules appended to the allowlist. Anything that runs repository code runs beside the review token.'
+    required: false
+    default: ''
+  approve-when-clean:
+    description: 'Submit an APPROVED review when nothing blocks and no human review is needed.'
+    required: false
+    default: 'true'
+  human-review-paths:
+    description: 'Newline-separated globs. Same rules as the GitHub workflow input.'
+    required: false
+    default: ''
+  gitea-mcp-version:
+    description: 'gitea-mcp release tag to download.'
+    required: false
+    default: 'v1.13.0'
+  claude-code-oauth-token:
+    description: 'Claude Code OAuth token. Preferred when set.'
+    required: false
+    default: ''
+  anthropic-api-key:
+    description: 'Anthropic API key, used only when claude-code-oauth-token is empty.'
+    required: false
+    default: ''
+  gitea-token:
+    description: 'Token to read the pull request and post the review with. Empty uses the job token.'
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Assert the triggering event
+      if: github.event_name != 'pull_request'
+      shell: bash
+      run: |
+        echo "::error::claude-review runs on pull_request only, but the caller triggered it on '${{ github.event_name }}'."
+        exit 1
+
+    - name: Skip when labelled
+      id: skip
+      shell: bash
+      env:
+        SKIP: ${{ contains(github.event.pull_request.labels.*.name, inputs.skip-label) }}
+        SKIP_LABEL: ${{ inputs.skip-label }}
+      run: |
+        echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+        if [ "$SKIP" = true ]; then echo "Labelled $SKIP_LABEL; not reviewing."; fi
+
+    - name: Check out the pull request
+      if: steps.skip.outputs.skip != 'true'
+      uses: https://github.com/actions/checkout@v4
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        fetch-depth: ${{ inputs.fetch-depth }}
+
+    - name: Review the pull request
+      if: steps.skip.outputs.skip != 'true'
+      shell: bash
+      env:
+        PROMPT_FILE: ${{ inputs.prompt-file }}
+        MODEL: ${{ inputs.model }}
+        EXTRA_ALLOWED_TOOLS: ${{ inputs.extra-allowed-tools }}
+        APPROVE_WHEN_CLEAN: ${{ inputs.approve-when-clean }}
+        HUMAN_REVIEW_PATHS: ${{ inputs.human-review-paths }}
+        GITEA_MCP_VERSION: ${{ inputs.gitea-mcp-version }}
+        OAUTH_TOKEN: ${{ inputs.claude-code-oauth-token }}
+        API_KEY: ${{ inputs.anthropic-api-key }}
+        GITEA_TOKEN: ${{ inputs.gitea-token || github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "$ACTION_PATH/run-gitea.sh"
+
+    # Upstream actions/upload-artifact@v4 refuses any server but github.com.
+    # Pinned: this fork's v4 is a branch.
+    - name: Upload the review log
+      if: always() && steps.skip.outputs.skip != 'true'
+      uses: https://github.com/christopherhx/gitea-upload-artifact@81f940d004763f986ba3582c007fd842dd5cb0d7 # v4
+      with:
+        name: claude-review-${{ github.run_id }}
+        path: claude-review-log/
+        retention-days: 5
+        if-no-files-found: warn

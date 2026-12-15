@@ -43,6 +43,9 @@ const token = env('GH_TOKEN');
 const repo = env('GITHUB_REPOSITORY');
 const number = Number(env('PR_NUMBER'));
 const head = env('HEAD_SHA');
+// Set by .github/actions/claude-review.
+const gitea = env('PLATFORM') === 'gitea';
+const apiBase = (env('GITHUB_API_URL') || 'https://api.github.com').replace(/\/$/, '');
 const approveWhenClean = env('APPROVE_WHEN_CLEAN') === 'true';
 const humanReviewPaths = env('HUMAN_REVIEW_PATHS')
   .split('\n')
@@ -56,7 +59,7 @@ for (const p of humanReviewPaths) {
 }
 
 const api = async (path, init) => {
-  const res = await fetch(`https://api.github.com/repos/${repo}${path}`, {
+  const res = await fetch(`${apiBase}/repos/${repo}${path}`, {
     signal: AbortSignal.timeout(15_000),
     ...init,
     headers: {
@@ -76,9 +79,10 @@ const api = async (path, init) => {
 const paginate = async (path) => {
   const all = [];
   for (let page = 1; page <= 30; page++) {
-    const batch = await api(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+    // Gitea reads `limit`, not `per_page`, and caps it below 100.
+    const batch = await api(`${path}${path.includes('?') ? '&' : '?'}per_page=100&limit=100&page=${page}`);
     all.push(...batch);
-    if (batch.length < 100) break;
+    if (batch.length === 0) break;
   }
   return all;
 };
@@ -101,6 +105,11 @@ const terminalApiError = () => {
 
 /** Anything that is not a clean, parseable result is a failure, never a pass. */
 const raw = env('FINDINGS');
+if (!raw && gitea) {
+  console.log('::error::the review produced no structured output');
+  console.log('This fails closed. The Claude Code output above says why: a credential, gitea-mcp, or the job timeout.');
+  process.exit(1);
+}
 if (!raw) {
   const apiError = terminalApiError();
   if (apiError) {
@@ -204,9 +213,13 @@ const pathReasons = async () => {
 
 /** Returns the review GitHub created, whose `user` is this run's identity. */
 const submit = async (event, lines) => {
+  // Gitea's approve event is APPROVED. Its reviewer posts no summary comment,
+  // so the findings go in the review body.
+  const wire = gitea && event === 'APPROVE' ? 'APPROVED' : event;
+  const body = [...lines, ...(gitea ? ['', ...findingLines] : []), '', MARKER].join('\n');
   const review = await api(`/pulls/${number}/reviews`, {
     method: 'POST',
-    body: JSON.stringify({ commit_id: head, event, body: [...lines, '', MARKER].join('\n') }),
+    body: JSON.stringify({ commit_id: head, event: wire, body }),
   });
   console.log(`Submitted a ${event} review for ${head.slice(0, 7)} as ${review.user?.login}.`);
   return review;
@@ -229,12 +242,20 @@ const dismissOwnStateReviews = async (own) => {
     const reviews = await paginate(`/pulls/${number}/reviews`);
     const stale = reviews.filter(
       (r) =>
-        ['CHANGES_REQUESTED', 'APPROVED'].includes(r.state) &&
+        ['CHANGES_REQUESTED', 'REQUEST_CHANGES', 'APPROVED'].includes(r.state) &&
         r.id !== own.id &&
         r.user?.login === own.user?.login &&
         (r.body ?? '').includes(MARKER)
     );
     for (const r of stale) {
+      // Gitea lets only an admin dismiss, but a reviewer may delete their own
+      // review. Deleting one makes the reviewer's previous one official again,
+      // so every stale one goes.
+      if (gitea) {
+        await api(`/pulls/${number}/reviews/${r.id}`, { method: 'DELETE' });
+        console.log(`Deleted ${r.state.toLowerCase()} review ${r.id}.`);
+        continue;
+      }
       await api(`/pulls/${number}/reviews/${r.id}/dismissals`, {
         method: 'PUT',
         body: JSON.stringify({ message: `Superseded by the review of ${head.slice(0, 7)}.` }),
@@ -243,6 +264,7 @@ const dismissOwnStateReviews = async (own) => {
     }
   } catch (error) {
     console.log(`::warning::could not dismiss the previous review: ${escapeData(error.message)}`);
+    if (gitea) return;
     console.log('A changes-requested review still blocks the merge, and an approval still counts, until someone dismisses it. On a protected branch the posting identity must be an admin or on the review-dismissal list.');
   }
 };
@@ -264,6 +286,7 @@ const counts = ['BLOCKER', 'HIGH', 'MEDIUM', 'LOW']
   .map(([s, n]) => `${n} ${s}`)
   .join(', ');
 const countLine = findings.length ? `${findings.length} finding(s): ${counts}.` : 'No findings.';
+const findingLines = findings.map((f) => `- **${f.severity}** \`${f.file}${f.line ? `:${f.line}` : ''}\` ${f.summary}`);
 
 try {
   if (!token || !repo || !Number.isInteger(number) || !head) {
