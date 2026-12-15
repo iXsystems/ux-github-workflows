@@ -431,6 +431,9 @@ workflow with no run reporting it.
 
 ### Gitea
 
+Gitea cannot call the reusable workflow. Gitea 28.4 runs a `workflow_call`
+only from a local `./` path: an `owner/repo` or URL `uses:`, even one on the
+same server, never starts a run, so a mirror of this repository does not help.
 Gitea repositories use the composite action `.github/actions/claude-review`,
 named by its full URL the way they already fetch `actions/checkout`. It runs
 the Claude Code CLI with [gitea-mcp](https://gitea.com/gitea/gitea-mcp) in

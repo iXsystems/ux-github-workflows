@@ -34,12 +34,10 @@ name: Claude Review (shared)
 # repo and cannot be passed as inputs, since `workflow_call` has no say in what
 # triggers the caller. Everything else lives here.
 #
-# Gitea cannot call this file. Since Gitea 1.27 a reusable workflow `uses:`
-# resolves only on the same Gitea instance, so a github.com workflow_call never
-# starts there. Gitea callers use the composite action
-# `.github/actions/claude-review` (full GitHub URL). GitHub callers stay on
-# this workflow; its steps are the GitHub path and are not shared with that
-# action. See the README.
+# Gitea cannot call this file: Gitea 28.4 runs a reusable workflow only from a
+# local `./` path. An owner/repo or URL `uses:`, even one on the same server,
+# never starts a run. Gitea callers use the composite action
+# `.github/actions/claude-review` by its full GitHub URL. See the README.
 #
 # Usage:
 #   jobs:
