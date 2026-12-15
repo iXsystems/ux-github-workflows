@@ -23,7 +23,8 @@
  * protection already gates on permission and records against a person.
  */
 
-import { readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 const BLOCKING = new Set(['BLOCKER', 'HIGH', 'MEDIUM']);
 // In every review this script posts, so "mine" can mean this workflow's and
@@ -65,24 +66,44 @@ const apiRoot = () => {
   return `${root}/repos/${repo}`;
 };
 
+const apiLog = env('GITEA_API_LOG');
+
+const recordApi = (entry) => {
+  if (!apiLog) return;
+  try {
+    mkdirSync(dirname(apiLog), { recursive: true });
+    const text = JSON.stringify(entry).split(token).join('[redacted]');
+    appendFileSync(apiLog, `${text}\n`);
+  } catch (error) {
+    console.log(`::warning::could not write the Gitea API log: ${escapeData(error.message)}`);
+  }
+};
+
 const api = async (path, init) => {
+  const quiet = init?.quiet === true;
+  const request = { ...init };
+  delete request.quiet;
+  const method = request.method ?? 'GET';
   const res = await fetch(`${apiRoot()}${path}`, {
     signal: AbortSignal.timeout(15_000),
-    ...init,
+    ...request,
     headers: {
       authorization: `bearer ${token}`,
       accept: 'application/vnd.github+json',
       'content-type': 'application/json',
-      ...init?.headers,
+      ...request.headers,
     },
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
     const clipped = detail.replace(/\s+/g, ' ').slice(0, 2000);
-    console.log(`::warning::${init?.method ?? 'GET'} ${path} -> HTTP ${res.status} ${escapeData(clipped)}`);
-    throw new Error(`${init?.method ?? 'GET'} ${path} -> HTTP ${res.status} ${clipped}`);
+    recordApi({ method, path, status: res.status, response: clipped });
+    if (!quiet) console.log(`::warning::${method} ${path} -> HTTP ${res.status} ${escapeData(clipped)}`);
+    throw new Error(`${method} ${path} -> HTTP ${res.status} ${clipped}`);
   }
-  return res.status === 204 ? null : res.json();
+  const body = res.status === 204 ? null : await res.json();
+  if (method !== 'GET') recordApi({ method, path, status: res.status, response: body });
+  return body;
 };
 
 const paginate = async (path) => {
@@ -223,29 +244,6 @@ const pathReasons = async () => {
   return reasons;
 };
 
-// Gitea's JSON field is new_position, and the server treats it as the line
-// number in the new file (modules/structs.CreatePullReviewComment.NewLineNum).
-// A missing or non-positive line is rejected for the whole review, so those
-// findings stay in the summary only. The model is not asked to post: gitea-mcp
-// v1.13.0 can create a review from new_line_num, and this run's review had none.
-const giteaComments = () => {
-  if (platform !== 'gitea') return [];
-  const comments = [];
-  for (const f of findings) {
-    const line = f.line;
-    if (!f.file || !Number.isInteger(line) || line < 1) {
-      console.log(`No inline comment for ${f.severity} ${f.file || '(no file)'}: it has no line.`);
-      continue;
-    }
-    comments.push({
-      path: String(f.file).replace(/^\//, ''),
-      body: `${f.severity}: ${f.summary}`,
-      new_position: line,
-    });
-  }
-  return comments;
-};
-
 const SUMMARY = '<!-- claude-review-summary -->';
 
 const summaryBody = () => {
@@ -284,30 +282,14 @@ const postSummary = async () => {
 /** Returns the review GitHub created, whose `user` is this run's identity. */
 const submit = async (event, lines) => {
   const wireEvent = platform === 'gitea' && event === 'APPROVE' ? 'APPROVED' : event;
-  const payload = { commit_id: head, event: wireEvent, body: [...lines, '', MARKER].join('\n') };
-  const comments = giteaComments();
-  if (comments.length) payload.comments = comments;
-  try {
-    const review = await api(`/pulls/${number}/reviews`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    console.log(`Submitted a ${event} review for ${head.slice(0, 7)} as ${review.user?.login} with ${comments.length} inline comment(s).`);
-    return review;
-  } catch (error) {
-    // A timeout or a dropped connection may have created the review. Only a
-    // response that refused the body is safe to post again, without comments.
-    if (!comments.length || !/HTTP \d+/.test(error.message)) throw error;
-    console.log(`::warning::the review with inline comments was refused: ${escapeData(error.message)}`);
-    console.log('Posting the verdict again without inline comments.');
-    delete payload.comments;
-    const review = await api(`/pulls/${number}/reviews`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    console.log(`Submitted a ${event} review for ${head.slice(0, 7)} as ${review.user?.login} with no inline comments.`);
-    return review;
-  }
+  // No comments array. On Gitea the model posts those through gitea-mcp.
+  // Attaching them here as well would duplicate every finding.
+  const review = await api(`/pulls/${number}/reviews`, {
+    method: 'POST',
+    body: JSON.stringify({ commit_id: head, event: wireEvent, body: [...lines, '', MARKER].join('\n') }),
+  });
+  console.log(`Submitted a ${event} review for ${head.slice(0, 7)} as ${review.user?.login}.`);
+  return review;
 };
 
 /**
@@ -321,8 +303,33 @@ const submit = async (event, lines) => {
  * Best effort: the verdict is already on the PR. Dismissal on a protected
  * branch needs admin or a place on the dismiss list, and a refusal must not
  * turn a clean review into a red check.
+ *
+ * Gitea is different. Dismissing is admin-only (a write collaborator gets
+ * 403 "Must be repo admin"), and Gitea counts only each reviewer's latest
+ * review, so a newer review from this user already replaces the old
+ * REQUEST_CHANGES. Skip unless GET /repos/{owner}/{repo} says this token is
+ * an admin. One info line, not a warning.
  */
+const tokenIsRepoAdmin = async () => {
+  try {
+    const info = await api('', { quiet: true });
+    return info?.permissions?.admin === true;
+  } catch (error) {
+    console.log(`Not dismissing earlier reviews: repository permissions could not be read (${escapeData(error.message)}).`);
+    return null;
+  }
+};
+
 const dismissOwnStateReviews = async (own) => {
+  if (platform === 'gitea') {
+    const admin = await tokenIsRepoAdmin();
+    if (admin !== true) {
+      if (admin === false) {
+        console.log('Not dismissing earlier reviews. On Gitea only a repository admin can dismiss, and a newer review from the same user replaces the previous one.');
+      }
+      return;
+    }
+  }
   try {
     const reviews = await paginate(`/pulls/${number}/reviews`);
     const stale = reviews.filter(
@@ -335,12 +342,14 @@ const dismissOwnStateReviews = async (own) => {
     for (const r of stale) {
       await api(`/pulls/${number}/reviews/${r.id}/dismissals`, {
         method: platform === 'gitea' ? 'POST' : 'PUT',
+        quiet: platform === 'gitea',
         body: JSON.stringify({ message: `Superseded by the review of ${head.slice(0, 7)}.` }),
       });
       console.log(`Dismissed ${r.state.toLowerCase().replace('_', '-')} review ${r.id}.`);
     }
   } catch (error) {
     console.log(`::warning::could not dismiss the previous review: ${escapeData(error.message)}`);
+    if (platform === 'gitea') return;
     console.log('A changes-requested review still blocks the merge, and an approval still counts, until someone dismisses it. On a protected branch the posting identity must be an admin or on the review-dismissal list.');
   }
 };

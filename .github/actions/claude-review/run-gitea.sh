@@ -123,11 +123,13 @@ const config = {
       command: `${process.cwd()}/.claude-review/gitea-mcp`,
       args: [
         '-t', 'stdio',
-        // Read only. submit-verdict.mjs posts the review, the inline comments
-        // and the summary. A second review from the model would duplicate them,
-        // and these names cannot merge, dismiss a review, or change labels.
+        // v1.13.0 exposes pull_request_review_write. create_pull_request_review
+        // is not a tool and not a deprecated alias, so naming it here drops the
+        // review tool. method create takes comments with path and new_line_num.
+        // There is no separate review-comment tool. pull_request_write is
+        // omitted so the model cannot merge.
         '--tools',
-        'pull_request_read,issue_read',
+        'pull_request_read,issue_read,pull_request_review_write',
       ],
       env: {
         GITEA_HOST: host,
@@ -142,7 +144,9 @@ NODE
 
 schema=$(node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))))' "$tooling/review/schema.json")
 
-tools='Read,Grep,Glob,Bash(git log:*),Bash(git blame:*),Bash(git show:*),Bash(git diff:*),mcp__gitea__pull_request_read,mcp__gitea__issue_read'
+# Exact names gitea-mcp v1.13.0 registers. dontAsk denies anything not listed
+# and does not ask, so a tool the server exposes but this list omits never runs.
+tools='Read,Grep,Glob,Bash(git log:*),Bash(git blame:*),Bash(git show:*),Bash(git diff:*),mcp__gitea__pull_request_read,mcp__gitea__issue_read,mcp__gitea__pull_request_review_write'
 if [ -n "$EXTRA_ALLOWED_TOOLS" ]; then
   tools="${tools},${EXTRA_ALLOWED_TOOLS}"
 fi
@@ -167,12 +171,25 @@ thread. Neither case removes a finding from the structured output. While a
 finding is still true it stays in that list at its own severity: the gate
 scores that list and nothing else.
 
-Do not post a review, an inline comment, or an issue comment. You have no
-tool that can. The gate posts them from your structured output: one inline
-comment on each finding that has a file and a line, the verdict review, and
-one summary comment. A comment you posted as well would be a second copy.
-Give every finding a file and a line when the diff has a line for it. The
-line is the line number in the new file.
+Put each finding that has a file and a line on that line. Post them as one
+review through pull_request_review_write, method create. That is the only
+review tool gitea-mcp v1.13.0 exposes; there is no separate review-comment
+tool. Call it with:
+- owner and repo from ${REPOSITORY}
+- pull_number ${PR_NUMBER}
+- commit_id ${HEAD_SHA}
+- state COMMENT
+- comments: path, body, and new_line_num for a line in the new file
+  (old_line_num for a deleted line). new_line_num is the file's line number.
+
+state must be COMMENT. Do not send APPROVED, REQUEST_CHANGES, or PENDING.
+Do not call delete, dismiss, submit, resolve_thread, or unresolve_thread.
+The gate submits the verdict from your structured output, and a second
+verdict from you would disagree with the check. The gate also posts the
+summary comment. Do not add or edit an issue comment.
+
+An existing thread you would repeat is replied to with method reply_comment,
+using the comment id from get_review_comments, not a second create.
 
 \`.claude-review/\` is tooling this job wrote. Do not review it.
 
@@ -196,15 +213,18 @@ EOF
 # isolation another way: no user/project/local settings (so no repo hooks),
 # no CLAUDE.md auto-discovery, no session on disk, and only the MCP config
 # passed here. --safe-mode would also skip CLAUDE.md, but it ignores
-# --mcp-config, which drops gitea-mcp. --json-schema is valid with
-# --output-format json on 2.1 and asks for structured_output.
+# --mcp-config, which drops gitea-mcp. --json-schema works with --print on
+# 2.1. stream-json keeps the result message's structured_output and also
+# records each tool call. --debug mcp writes the MCP traffic to a file.
 claude_args=(
   --strict-mcp-config
   --permission-mode dontAsk
   --no-session-persistence
   --model "$MODEL"
-  --output-format json
+  --output-format stream-json
   --json-schema "$schema"
+  --debug mcp
+  --debug-file .claude-review/claude-debug.log
   --allowedTools "$tools"
   --mcp-config .claude-review/mcp.json
 )
@@ -230,34 +250,100 @@ set +e
 claude_status=$?
 set -e
 
+mkdir -p claude-review-artifact
 node --input-type=module <<'NODE'
-import { readFileSync, writeFileSync } from 'node:fs';
-const raw = readFileSync('.claude-review/claude.json', 'utf8').trim();
-let parsed = null;
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+const secrets = [process.env.OAUTH_TOKEN, process.env.API_KEY, process.env.GITEA_TOKEN].filter((s) => s);
+const redact = (value) => {
+  let text = String(value ?? '');
+  for (const secret of secrets) text = text.split(secret).join('[redacted]');
+  return text;
+};
+const read = (path) => {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return '';
+  }
+};
+const raw = read('.claude-review/claude.json').trim();
+let objs = [];
 if (raw) {
   try {
-    parsed = JSON.parse(raw);
+    const one = JSON.parse(raw);
+    objs = Array.isArray(one) ? one : [one];
   } catch {
-    const objs = [];
     for (const line of raw.split('\n')) {
       if (!line) continue;
       try {
         objs.push(JSON.parse(line));
       } catch {
-        // A non-JSON line is still printed from the raw stdout below.
+        // A non-JSON line stays in the raw stdout artifact.
       }
     }
-    parsed = objs.findLast((item) => item?.type === 'result') ?? objs.at(-1) ?? null;
   }
 }
+const parsed = objs.findLast((item) => item?.type === 'result') ?? objs.at(-1) ?? null;
 const structured = parsed?.structured_output ?? null;
 const message = parsed?.result ?? parsed?.error ?? '';
 writeFileSync('.claude-review/findings.json', structured ? JSON.stringify(structured) : '');
 writeFileSync('.claude-review/execution.json', JSON.stringify(parsed ? [parsed] : []));
 writeFileSync('.claude-review/claude-message.txt', typeof message === 'string' ? message : JSON.stringify(message));
-if (!structured) {
-  console.log('Claude Code returned no structured_output.');
+if (!structured) console.log('Claude Code returned no structured_output.');
+
+const textOf = (content) => {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map((part) => part?.text ?? '').join(' ');
+  return JSON.stringify(content ?? '');
+};
+const calls = [];
+const requests = new Map();
+for (const item of objs) {
+  const blocks = [];
+  if (Array.isArray(item?.message?.content)) blocks.push(...item.message.content);
+  if (item?.type === 'tool_use' || item?.type === 'tool_result') blocks.push(item);
+  for (const block of blocks) {
+    if (block?.type === 'tool_use' && block.id) {
+      requests.set(block.id, { name: block.name, input: block.input });
+      calls.push({ type: 'call', id: block.id, name: block.name, input: block.input });
+    } else if (block?.type === 'tool_result') {
+      const req = requests.get(block.tool_use_id);
+      calls.push({
+        type: 'result',
+        id: block.tool_use_id,
+        name: req?.name,
+        input: req?.input,
+        is_error: block.is_error === true,
+        content: textOf(block.content).slice(0, 4000),
+      });
+    }
+  }
 }
+for (const call of calls) {
+  if (call.type !== 'result' || !call.is_error) continue;
+  console.log(`::error::gitea-mcp ${call.name || 'tool'} failed: ${redact(call.content).replace(/\s+/g, ' ').slice(0, 2000)}`);
+}
+const created = calls.some(
+  (call) =>
+    call.type === 'result' &&
+    !call.is_error &&
+    String(call.name ?? '').includes('pull_request_review_write') &&
+    call.input?.method === 'create'
+);
+const needsLine = Array.isArray(structured?.findings) &&
+  structured.findings.some((f) => f?.file && Number.isInteger(f.line) && f.line >= 1);
+if (needsLine && !created) {
+  console.log('::error::Claude did not post inline comments through gitea-mcp pull_request_review_write method create. The gate posts the verdict and the summary only, and does not attach the comments itself.');
+}
+
+mkdirSync('claude-review-artifact', { recursive: true });
+const artifact = (name, text) => writeFileSync(`claude-review-artifact/${name}`, redact(text));
+artifact('findings.json', structured ? JSON.stringify(structured, null, 2) : '');
+artifact('claude-result.json', parsed ? JSON.stringify(parsed, null, 2) : '');
+artifact('claude-stdout.txt', raw);
+artifact('claude-stderr.txt', read('.claude-review/claude.err'));
+artifact('mcp-calls.jsonl', calls.map((call) => JSON.stringify(call)).join('\n') + (calls.length ? '\n' : ''));
+artifact('claude-debug.log', read('.claude-review/claude-debug.log'));
 NODE
 
 if [ "$claude_status" -ne 0 ] || [ ! -s .claude-review/findings.json ]; then
@@ -288,4 +374,13 @@ export PR_NUMBER
 export HEAD_SHA
 export APPROVE_WHEN_CLEAN
 export HUMAN_REVIEW_PATHS
+export GITEA_API_LOG=$PWD/claude-review-artifact/gitea-api.json
+set +e
 node "$tooling/review/submit-verdict.mjs"
+gate_status=$?
+set -e
+if [ -f "$GITEA_API_LOG" ]; then
+  redacted=$(redact "$(cat "$GITEA_API_LOG")")
+  printf '%s\n' "$redacted" > "$GITEA_API_LOG"
+fi
+exit "$gate_status"

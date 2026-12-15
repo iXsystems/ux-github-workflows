@@ -172,3 +172,16 @@ runs:
         ACTION_REF: ${{ github.action_ref }}
         TOOLING_REF: ${{ inputs.tooling-ref }}
       run: bash "$ACTION_PATH/run-gitea.sh"
+
+    # Upstream actions/upload-artifact@v4 refuses every server but github.com.
+    # This fork is the v4 API and is what connect/cui already uses on Gitea
+    # 28.4 with act_runner 6.2. The directory is not hidden: the fork uploads
+    # hidden files, and a visible path does not depend on that.
+    - name: Upload the review log
+      if: always()
+      uses: https://github.com/christopherhx/gitea-upload-artifact@v4
+      with:
+        name: claude-review-${{ github.run_id }}
+        path: claude-review-artifact/
+        retention-days: 5
+        if-no-files-found: warn

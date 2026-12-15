@@ -464,7 +464,7 @@ jobs:
           claude-code-oauth-token: ${{ secrets.UX_CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic-api-key: ${{ secrets.CLAUDE_API_KEY }}
           # Optional. Empty uses the job token.
-          gitea-token: ${{ secrets.GITEA_REVIEW_TOKEN }}
+          gitea-token: ${{ secrets.CLAUDE_REVIEWER_TOKEN }}
 ```
 
 `platform` defaults to `auto`: `GITEA_ACTIONS=true`, or any `github.server_url`
@@ -481,17 +481,33 @@ What the action runs:
   loaded, and sets `CLAUDE_CODE_DISABLE_CLAUDE_MDS`. `--safe-mode` is not
   used, because it drops servers passed to `--mcp-config`.
 - `gitea-mcp` (default release `v1.13.0`, downloaded in the job; the runner
-  image does not have it). Tools are limited to reading the pull request
-  and its comments. The gate posts the review. The binary is the Linux build
-  for the runner arch from `https://gitea.com/gitea/gitea-mcp/releases`.
-  Docker is not required.
+  image does not have it). The model may read the pull request
+  (`pull_request_read`, `issue_read`) and post inline comments
+  (`pull_request_review_write`, method `create`, `comments` with `path` and
+  `new_line_num`). v1.13.0 has no separate review-comment tool, and
+  `create_pull_request_review` is not a name it accepts. The binary is the
+  Linux build for the runner arch from
+  `https://gitea.com/gitea/gitea-mcp/releases`. Docker is not required.
 - Node 22 if the image's Node is older than 20, because `submit-verdict.mjs`
   uses `findLast`. Node is downloaded from nodejs.org into the workspace.
 - The same `review/schema.json`, `review/rubric.md` and `review/submit-verdict.mjs`.
   The script posts the verdict to `GITHUB_API_URL` when `PLATFORM=gitea`.
-  Gitea's approve event is `APPROVED`. The gate posts the inline comments
-  in that review (`new_position` is the line in the new file) and one summary
-  issue comment. The model is not given a tool that posts.
+  Gitea's approve event is `APPROVED`. The verdict body has no `comments`
+  array: the model already posted those, and the gate does not post them
+  again when that call fails. The gate does post one summary issue comment.
+  On Gitea it does not dismiss an earlier review unless
+  `GET /repos/{owner}/{repo}` reports `permissions.admin` for the token.
+  Dismissing is admin-only, and Gitea already counts only that reviewer's
+  latest review, so a newer one replaces a request for changes. A token that
+  is not an admin logs one line and does not call the dismissals API.
+- Every run uploads `claude-review-<run id>` through
+  `https://github.com/christopherhx/gitea-upload-artifact@v4` (`if: always()`).
+  Upstream `actions/upload-artifact@v4` refuses any server but github.com; this
+  fork is the one connect/cui uses on Gitea 28.4 with act_runner 6.2. The
+  artifact holds the structured findings, Claude's result, stdout and stderr,
+  the MCP tool-call transcript and debug log, and the Gitea responses from
+  the verdict post. Tokens are redacted. The GitHub workflow already uploads
+  its transcript and is unchanged.
 
 Secrets and variables, on the Gitea repository's Actions settings:
 
@@ -499,7 +515,7 @@ Secrets and variables, on the Gitea repository's Actions settings:
 |---|---|---|---|
 | `UX_CLAUDE_CODE_OAUTH_TOKEN` | Secret | One of these two | Claude Code OAuth token (`claude setup-token`). Same secret the GitHub workflow prefers. |
 | `CLAUDE_API_KEY` | Secret | One of these two | Anthropic API key. Used only when the OAuth token is unset or empty. Same name as on GitHub. |
-| `GITEA_REVIEW_TOKEN` | Secret | No | Gitea access token with `write:repository`, for a user who may review the repository and who does not open the pull requests under review. Gitea refuses an approval or a request for changes from the pull request's author. Leave unset to use the automatic job token (`GITHUB_TOKEN`, which is `GITEA_TOKEN`). `write:issue` can comment and cannot submit a review. |
+| `CLAUDE_REVIEWER_TOKEN` | Secret | No | Token for a dedicated reviewer, for example `claude-review`: a write collaborator, not an admin. Scope `write:repository`. That user must not open the pull requests under review, because Gitea refuses an approval or a request for changes from the author. Leave unset to use the automatic job token (`GITHUB_TOKEN`, which is `GITEA_TOKEN`). `write:issue` can comment and cannot submit a review. |
 | `CLAUDE_REVIEW_MODEL` | — | No | Not a variable of this action. Pass `model:` in the workflow to override `claude-opus-5-5`. |
 
 The runner needs outbound HTTPS to `github.com` (the action and Node),
