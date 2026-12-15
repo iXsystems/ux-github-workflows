@@ -40,7 +40,11 @@ inputs:
     required: false
     default: ''
   tooling-ref:
-    description: 'Ref of this repository to take review/ from. Empty uses the ref this action was called at, then master.'
+    description: >-
+      Deprecated and ignored. The schema, rubric and gate are read from this
+      action's own repository checkout, which is the ref in uses:, so they
+      cannot drift from the action. Still accepted so an existing caller that
+      passes it keeps working. A value other than that ref logs a warning.
     required: false
     default: ''
   gitea-mcp-version:
@@ -141,14 +145,10 @@ runs:
         ref: ${{ github.event.pull_request.head.sha }}
         fetch-depth: ${{ inputs.fetch-depth }}
 
-    - name: Check out the review tooling
-      if: steps.skip.outputs.skip != 'true'
-      uses: https://github.com/actions/checkout@v4
-      with:
-        repository: iXsystems/ux-github-workflows
-        ref: ${{ inputs.tooling-ref != '' && inputs.tooling-ref || github.action_ref || 'master' }}
-        path: .claude-review/tooling
-        sparse-checkout: review
+    # No second checkout. actions/checkout of this repository on Gitea
+    # resolves the name against the Gitea server. act_runner already
+    # downloaded the whole repository for this action, and review/ is in
+    # that tree. run-gitea.sh reads it from github.action_path.
 
     - name: Review the pull request
       if: steps.skip.outputs.skip != 'true'
@@ -169,4 +169,6 @@ runs:
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         ACTION_PATH: ${{ github.action_path }}
+        ACTION_REF: ${{ github.action_ref }}
+        TOOLING_REF: ${{ inputs.tooling-ref }}
       run: bash "$ACTION_PATH/run-gitea.sh"

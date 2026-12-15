@@ -465,8 +465,6 @@ jobs:
           anthropic-api-key: ${{ secrets.CLAUDE_API_KEY }}
           # Optional. Empty uses the job token.
           gitea-token: ${{ secrets.GITEA_REVIEW_TOKEN }}
-          # Pin to the same ref as the action while that ref is not master.
-          tooling-ref: master
 ```
 
 `platform` defaults to `auto`: `GITEA_ACTIONS=true`, or any `github.server_url`
@@ -500,18 +498,23 @@ Secrets and variables, on the Gitea repository's Actions settings:
 | `GITEA_REVIEW_TOKEN` | Secret | No | Gitea access token with `write:repository`, for a user who may review the repository and who does not open the pull requests under review. Gitea refuses an approval or a request for changes from the pull request's author. Leave unset to use the automatic job token (`GITHUB_TOKEN`, which is `GITEA_TOKEN`). `write:issue` can comment and cannot submit a review. |
 | `CLAUDE_REVIEW_MODEL` | — | No | Not a variable of this action. Pass `model:` in the workflow to override `claude-opus-5-5`. |
 
-The runner needs outbound HTTPS to `github.com` (the action, the tooling
-checkout, Node), `gitea.com` (the MCP binary), `claude.ai` (the CLI installer)
-and `api.anthropic.com` (the review). It does not need Node, the Claude CLI or
+The runner needs outbound HTTPS to `github.com` (the action and Node),
+`gitea.com` (the MCP binary), `claude.ai` (the CLI installer) and
+`api.anthropic.com` (the review). It does not need Node, the Claude CLI or
 gitea-mcp preinstalled. The job holds its runner for the whole agent session,
 including those downloads. On a runner with one slot, everything else queues
 behind that wait. The caller's job `timeout-minutes` is the cap; the GitHub
 workflow uses 20.
 
-`tooling-ref` must be the ref that contains this Gitea support. A caller that
-pins the action to a branch and leaves `tooling-ref` at `master` scores the
-review with master's `submit-verdict.mjs`, which does not know `PLATFORM=gitea`
-until this change is on `master`. Pass the same ref for both until then.
+The schema, rubric and gate are the copies in the repository act_runner
+downloaded for the action. `github.action_path` points at
+`.github/actions/claude-review` inside that tree, and the script walks up to
+`review/`. There is no second checkout: `actions/checkout` with
+`repository: iXsystems/ux-github-workflows` asks the Gitea server, which does
+not have this repository. `tooling-ref` is still accepted and ignored, so a
+caller that passes it does not break. A value other than the action's ref
+logs a warning. The GitHub workflow still checks its tooling out at its own
+`tooling-ref`.
 
 ## Actions
 

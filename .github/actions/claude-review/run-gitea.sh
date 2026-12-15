@@ -25,6 +25,32 @@ if [ ! -f "$PROMPT_FILE" ]; then
   die "prompt-file '$PROMPT_FILE' does not exist in ${REPOSITORY}."
 fi
 
+# act_runner clones the whole repository and copies it into the job.
+# github.action_path is <that copy>/.github/actions/claude-review, so review/
+# is a few directories above the action. A checkout of this repository by
+# name would ask the Gitea server for it.
+if [ -z "${ACTION_PATH:-}" ]; then
+  die "github.action_path is empty, so review/ cannot be found."
+fi
+dir=$ACTION_PATH
+tooling=
+for _ in 1 2 3 4 5 6; do
+  if [ -f "$dir/review/schema.json" ] && [ -f "$dir/review/rubric.md" ] && [ -f "$dir/review/submit-verdict.mjs" ]; then
+    tooling=$(cd "$dir" && pwd)
+    break
+  fi
+  parent=$(dirname "$dir")
+  [ "$parent" = "$dir" ] && break
+  dir=$parent
+done
+if [ -z "$tooling" ]; then
+  die "review/schema.json, rubric.md and submit-verdict.mjs are not above ${ACTION_PATH}. The action checkout does not contain the repository."
+fi
+echo "Review tooling: $tooling/review (action ref ${ACTION_REF:-unknown})."
+if [ -n "${TOOLING_REF:-}" ] && [ "${ACTION_REF:-}" != "$TOOLING_REF" ]; then
+  echo "::warning::tooling-ref '${TOOLING_REF}' is ignored. The gate comes from the action checkout (${ACTION_REF:-unknown}), because checking out this repository by name resolves against the Gitea server."
+fi
+
 mkdir -p .claude-review
 if [ -f .git/info/exclude ]; then
   grep -qxF '/.claude-review/' .git/info/exclude || echo '/.claude-review/' >> .git/info/exclude
@@ -113,7 +139,7 @@ writeFileSync('.claude-review/mcp.json', JSON.stringify(config));
 chmodSync('.claude-review/mcp.json', 0o600);
 NODE
 
-schema=$(node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))))' .claude-review/tooling/review/schema.json)
+schema=$(node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))))' "$tooling/review/schema.json")
 
 tools='Read,Grep,Glob,Bash(git log:*),Bash(git blame:*),Bash(git show:*),Bash(git diff:*),mcp__gitea__pull_request_read,mcp__gitea__pull_request_review_write,mcp__gitea__issue_read,mcp__gitea__issue_write'
 if [ -n "$EXTRA_ALLOWED_TOOLS" ]; then
@@ -176,7 +202,7 @@ EOF
   echo
   echo '# Severity rubric'
   echo
-  cat .claude-review/tooling/review/rubric.md
+  cat "$tooling/review/rubric.md"
 } > .claude-review/prompt.md
 
 if [ -n "$OAUTH_TOKEN" ]; then
@@ -236,4 +262,4 @@ export PR_NUMBER
 export HEAD_SHA
 export APPROVE_WHEN_CLEAN
 export HUMAN_REVIEW_PATHS
-node .claude-review/tooling/review/submit-verdict.mjs
+node "$tooling/review/submit-verdict.mjs"
