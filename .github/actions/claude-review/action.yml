@@ -1,16 +1,11 @@
 name: Claude Review (Gitea)
 description: >-
-  Gitea entry point for the shared Claude review. GitHub callers keep using
-  .github/workflows/claude-review.yml. Gitea Actions cannot call that reusable
-  workflow on github.com, so they call this action by its full URL. The
-  reviewer is Claude Code with gitea-mcp, scored by the same rubric and
-  submit-verdict.mjs.
+  The shared Claude review for Gitea, which cannot call
+  .github/workflows/claude-review.yml. Claude Code with gitea-mcp, scored by
+  the same rubric and review/submit-verdict.mjs. GitHub callers use the
+  workflow.
 
 inputs:
-  platform:
-    description: 'auto, github, or gitea. auto treats any server other than https://github.com, and GITEA_ACTIONS=true, as Gitea.'
-    required: false
-    default: 'auto'
   model:
     description: 'Model passed to the Claude Code CLI.'
     required: false
@@ -24,7 +19,7 @@ inputs:
     required: false
     default: 'skip-claude'
   fetch-depth:
-    description: 'Checkout depth. The authoritative diff is the one gitea-mcp reads, not the checkout range.'
+    description: 'Checkout depth. The reviewer reads the diff from gitea-mcp, not the checkout.'
     required: false
     default: '10'
   extra-allowed-tools:
@@ -32,27 +27,19 @@ inputs:
     required: false
     default: ''
   approve-when-clean:
-    description: 'Submit an APPROVE review when nothing blocks and no human review is needed.'
+    description: 'Submit an APPROVED review when nothing blocks and no human review is needed.'
     required: false
     default: 'true'
   human-review-paths:
     description: 'Newline-separated globs. Same rules as the GitHub workflow input.'
     required: false
     default: ''
-  tooling-ref:
-    description: >-
-      Deprecated and ignored. The schema, rubric and gate are read from this
-      action's own repository checkout, which is the ref in uses:, so they
-      cannot drift from the action. Still accepted so an existing caller that
-      passes it keeps working. A value other than that ref logs a warning.
-    required: false
-    default: ''
   gitea-mcp-version:
-    description: 'gitea-mcp release tag to download. The binary is not on the runner image.'
+    description: 'gitea-mcp release tag to download.'
     required: false
     default: 'v1.13.0'
   claude-code-oauth-token:
-    description: 'Claude Code OAuth token. Preferred when set, same input as the GitHub workflow.'
+    description: 'Claude Code OAuth token. Preferred when set.'
     required: false
     default: ''
   anthropic-api-key:
@@ -60,7 +47,7 @@ inputs:
     required: false
     default: ''
   gitea-token:
-    description: 'Token gitea-mcp posts with. Empty uses the job token (github.token / GITEA_TOKEN).'
+    description: 'Token to read the pull request and post the review with. Empty uses the job token.'
     required: false
     default: ''
 
@@ -74,69 +61,15 @@ runs:
         echo "::error::claude-review runs on pull_request only, but the caller triggered it on '${{ github.event_name }}'."
         exit 1
 
-    - name: Check an auth secret is present
-      shell: bash
-      env:
-        API_KEY: ${{ inputs.anthropic-api-key }}
-        OAUTH_TOKEN: ${{ inputs.claude-code-oauth-token }}
-      run: |
-        if [ -z "$API_KEY" ] && [ -z "$OAUTH_TOKEN" ]; then
-          echo "::error::pass anthropic-api-key or claude-code-oauth-token; neither is set."
-          echo "On Gitea these are the same secrets the GitHub workflow maps:"
-          echo "UX_CLAUDE_CODE_OAUTH_TOKEN (preferred) and CLAUDE_API_KEY."
-          exit 1
-        fi
-        if [ -n "$OAUTH_TOKEN" ]; then
-          echo "Authenticating with claude-code-oauth-token (subscription billing)."
-          if [ -n "$API_KEY" ]; then
-            echo "anthropic-api-key is also set and is ignored while the token is present."
-          fi
-        else
-          echo "Authenticating with anthropic-api-key (API billing)."
-        fi
-
-    - name: Detect the platform
-      id: platform
-      shell: bash
-      env:
-        PLATFORM_INPUT: ${{ inputs.platform }}
-      run: |
-        server="${GITHUB_SERVER_URL:-https://github.com}"
-        case "$PLATFORM_INPUT" in
-          github) platform=github ;;
-          gitea) platform=gitea ;;
-          auto)
-            if [ "${GITEA_ACTIONS:-}" = "true" ] || [ "$server" != "https://github.com" ]; then
-              platform=gitea
-            else
-              platform=github
-            fi
-            ;;
-          *)
-            echo "::error::platform must be auto, github, or gitea (got '$PLATFORM_INPUT')."
-            exit 1
-            ;;
-        esac
-        echo "name=$platform" >> "$GITHUB_OUTPUT"
-        echo "Platform: $platform (server $server)."
-        if [ "$platform" = "github" ]; then
-          echo "::error::On GitHub, call .github/workflows/claude-review.yml. This action is the Gitea entry point, so the GitHub steps stay in that workflow."
-          exit 1
-        fi
-
     - name: Skip when labelled
       id: skip
       shell: bash
       env:
-        HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, inputs.skip-label) }}
+        SKIP: ${{ contains(github.event.pull_request.labels.*.name, inputs.skip-label) }}
         SKIP_LABEL: ${{ inputs.skip-label }}
       run: |
-        if [ "$HAS_LABEL" = "true" ]; then
-          echo "skip=true" >> "$GITHUB_OUTPUT"
-          echo "Label $SKIP_LABEL is set; not reviewing."
-        else
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-        fi
+        echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+        if [ "$SKIP" = true ]; then echo "Labelled $SKIP_LABEL; not reviewing."; fi
 
     - name: Check out the pull request
       if: steps.skip.outputs.skip != 'true'
@@ -144,11 +77,6 @@ runs:
       with:
         ref: ${{ github.event.pull_request.head.sha }}
         fetch-depth: ${{ inputs.fetch-depth }}
-
-    # No second checkout. actions/checkout of this repository on Gitea
-    # resolves the name against the Gitea server. act_runner already
-    # downloaded the whole repository for this action, and review/ is in
-    # that tree. run-gitea.sh reads it from github.action_path.
 
     - name: Review the pull request
       if: steps.skip.outputs.skip != 'true'
@@ -162,26 +90,19 @@ runs:
         GITEA_MCP_VERSION: ${{ inputs.gitea-mcp-version }}
         OAUTH_TOKEN: ${{ inputs.claude-code-oauth-token }}
         API_KEY: ${{ inputs.anthropic-api-key }}
-        GITEA_TOKEN: ${{ inputs.gitea-token != '' && inputs.gitea-token || github.token }}
-        GITEA_HOST: ${{ github.server_url }}
-        REPOSITORY: ${{ github.repository }}
+        GITEA_TOKEN: ${{ inputs.gitea-token || github.token }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         ACTION_PATH: ${{ github.action_path }}
-        ACTION_REF: ${{ github.action_ref }}
-        TOOLING_REF: ${{ inputs.tooling-ref }}
       run: bash "$ACTION_PATH/run-gitea.sh"
 
-    # Upstream actions/upload-artifact@v4 refuses every server but github.com.
-    # This fork is the v4 API and is what connect/cui already uses on Gitea
-    # 28.4 with act_runner 6.2. The directory is not hidden: the fork uploads
-    # hidden files, and a visible path does not depend on that.
+    # Upstream actions/upload-artifact@v4 refuses any server but github.com.
     - name: Upload the review log
-      if: always()
+      if: always() && steps.skip.outputs.skip != 'true'
       uses: https://github.com/christopherhx/gitea-upload-artifact@v4
       with:
         name: claude-review-${{ github.run_id }}
-        path: claude-review-artifact/
+        path: claude-review-log/
         retention-days: 5
         if-no-files-found: warn

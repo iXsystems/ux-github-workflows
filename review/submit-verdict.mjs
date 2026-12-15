@@ -23,8 +23,7 @@
  * protection already gates on permission and records against a person.
  */
 
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { readFileSync } from 'node:fs';
 
 const BLOCKING = new Set(['BLOCKER', 'HIGH', 'MEDIUM']);
 // In every review this script posts, so "mine" can mean this workflow's and
@@ -44,9 +43,9 @@ const token = env('GH_TOKEN');
 const repo = env('GITHUB_REPOSITORY');
 const number = Number(env('PR_NUMBER'));
 const head = env('HEAD_SHA');
-// Unset on GitHub. The Gitea action sets it and posts to GITHUB_API_URL, which
-// that runner points at the Gitea API. Gitea's approve event is APPROVED.
-const platform = env('PLATFORM');
+// Set by .github/actions/claude-review.
+const gitea = env('PLATFORM') === 'gitea';
+const apiBase = (env('GITHUB_API_URL') || 'https://api.github.com').replace(/\/$/, '');
 const approveWhenClean = env('APPROVE_WHEN_CLEAN') === 'true';
 const humanReviewPaths = env('HUMAN_REVIEW_PATHS')
   .split('\n')
@@ -59,59 +58,31 @@ for (const p of humanReviewPaths) {
   }
 }
 
-const apiRoot = () => {
-  if (platform !== 'gitea') return `https://api.github.com/repos/${repo}`;
-  const root = env('GITHUB_API_URL').replace(/\/$/, '');
-  if (!root) throw new Error('PLATFORM=gitea requires GITHUB_API_URL');
-  return `${root}/repos/${repo}`;
-};
-
-const apiLog = env('GITEA_API_LOG');
-
-const recordApi = (entry) => {
-  if (!apiLog) return;
-  try {
-    mkdirSync(dirname(apiLog), { recursive: true });
-    const text = JSON.stringify(entry).split(token).join('[redacted]');
-    appendFileSync(apiLog, `${text}\n`);
-  } catch (error) {
-    console.log(`::warning::could not write the Gitea API log: ${escapeData(error.message)}`);
-  }
-};
-
 const api = async (path, init) => {
-  const quiet = init?.quiet === true;
-  const request = { ...init };
-  delete request.quiet;
-  const method = request.method ?? 'GET';
-  const res = await fetch(`${apiRoot()}${path}`, {
+  const res = await fetch(`${apiBase}/repos/${repo}${path}`, {
     signal: AbortSignal.timeout(15_000),
-    ...request,
+    ...init,
     headers: {
       authorization: `bearer ${token}`,
       accept: 'application/vnd.github+json',
       'content-type': 'application/json',
-      ...request.headers,
+      ...init?.headers,
     },
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
-    const clipped = detail.replace(/\s+/g, ' ').slice(0, 2000);
-    recordApi({ method, path, status: res.status, response: clipped });
-    if (!quiet) console.log(`::warning::${method} ${path} -> HTTP ${res.status} ${escapeData(clipped)}`);
-    throw new Error(`${method} ${path} -> HTTP ${res.status} ${clipped}`);
+    throw new Error(`${init?.method ?? 'GET'} ${path} -> HTTP ${res.status} ${detail.slice(0, 300)}`);
   }
-  const body = res.status === 204 ? null : await res.json();
-  if (method !== 'GET') recordApi({ method, path, status: res.status, response: body });
-  return body;
+  return res.status === 204 ? null : res.json();
 };
 
 const paginate = async (path) => {
   const all = [];
   for (let page = 1; page <= 30; page++) {
-    const batch = await api(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+    // Gitea reads `limit`, not `per_page`, and caps it below 100.
+    const batch = await api(`${path}${path.includes('?') ? '&' : '?'}per_page=100&limit=100&page=${page}`);
     all.push(...batch);
-    if (batch.length < 100) break;
+    if (batch.length === 0) break;
   }
   return all;
 };
@@ -134,16 +105,12 @@ const terminalApiError = () => {
 
 /** Anything that is not a clean, parseable result is a failure, never a pass. */
 const raw = env('FINDINGS');
+if (!raw && gitea) {
+  console.log('::error::the review produced no structured output');
+  console.log('This fails closed. The Claude Code output above says why: a credential, gitea-mcp, or the job timeout.');
+  process.exit(1);
+}
 if (!raw) {
-  if (platform === 'gitea') {
-    console.log('::error::the review produced no structured output');
-    console.log(
-      'The Gitea reviewer did not return JSON matching the schema, so this fails ' +
-      'closed. Check the Claude Code step above: a missing credential, a gitea-mcp ' +
-      'that did not start, or the job timeout.'
-    );
-    process.exit(1);
-  }
   const apiError = terminalApiError();
   if (apiError) {
     console.log(`::error::the review never ran — ${escapeData(apiError)}`);
@@ -244,49 +211,15 @@ const pathReasons = async () => {
   return reasons;
 };
 
-const SUMMARY = '<!-- claude-review-summary -->';
-
-const summaryBody = () => {
-  const items = findings.map((f) => {
-    const where = f.file ? `\`${f.file}${Number.isInteger(f.line) ? `:${f.line}` : ''}\`` : '(no file)';
-    return `- **${f.severity}** ${where} ${f.summary}`;
-  });
-  return [SUMMARY, '', countLine, '', ...(items.length ? items : ['No findings.'])].join('\n');
-};
-
-/** One summary comment, edited in place, same marker the GitHub reviewer uses. */
-const postSummary = async () => {
-  if (platform !== 'gitea') return;
-  const body = summaryBody();
-  try {
-    const comments = await paginate(`/issues/${number}/comments`);
-    const existing = comments.find((c) => (c.body ?? '').includes(SUMMARY));
-    if (existing) {
-      await api(`/issues/comments/${existing.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ body }),
-      });
-      console.log(`Updated summary comment ${existing.id}.`);
-    } else {
-      const created = await api(`/issues/${number}/comments`, {
-        method: 'POST',
-        body: JSON.stringify({ body }),
-      });
-      console.log(`Posted summary comment ${created.id}.`);
-    }
-  } catch (error) {
-    console.log(`::warning::could not post the summary comment: ${escapeData(error.message)}`);
-  }
-};
-
 /** Returns the review GitHub created, whose `user` is this run's identity. */
 const submit = async (event, lines) => {
-  const wireEvent = platform === 'gitea' && event === 'APPROVE' ? 'APPROVED' : event;
-  // No comments array. On Gitea the model posts those through gitea-mcp.
-  // Attaching them here as well would duplicate every finding.
+  // Gitea's approve event is APPROVED. Its reviewer posts no summary comment,
+  // so the findings go in the review body.
+  const wire = gitea && event === 'APPROVE' ? 'APPROVED' : event;
+  const body = [...lines, ...(gitea ? ['', ...findingLines] : []), '', MARKER].join('\n');
   const review = await api(`/pulls/${number}/reviews`, {
     method: 'POST',
-    body: JSON.stringify({ commit_id: head, event: wireEvent, body: [...lines, '', MARKER].join('\n') }),
+    body: JSON.stringify({ commit_id: head, event: wire, body }),
   });
   console.log(`Submitted a ${event} review for ${head.slice(0, 7)} as ${review.user?.login}.`);
   return review;
@@ -303,53 +236,28 @@ const submit = async (event, lines) => {
  * Best effort: the verdict is already on the PR. Dismissal on a protected
  * branch needs admin or a place on the dismiss list, and a refusal must not
  * turn a clean review into a red check.
- *
- * Gitea is different. Dismissing is admin-only (a write collaborator gets
- * 403 "Must be repo admin"), and Gitea counts only each reviewer's latest
- * review, so a newer review from this user already replaces the old
- * REQUEST_CHANGES. Skip unless GET /repos/{owner}/{repo} says this token is
- * an admin. One info line, not a warning.
  */
-const tokenIsRepoAdmin = async () => {
-  try {
-    const info = await api('', { quiet: true });
-    return info?.permissions?.admin === true;
-  } catch (error) {
-    console.log(`Not dismissing earlier reviews: repository permissions could not be read (${escapeData(error.message)}).`);
-    return null;
-  }
-};
-
 const dismissOwnStateReviews = async (own) => {
-  if (platform === 'gitea') {
-    const admin = await tokenIsRepoAdmin();
-    if (admin !== true) {
-      if (admin === false) {
-        console.log('Not dismissing earlier reviews. On Gitea only a repository admin can dismiss, and a newer review from the same user replaces the previous one.');
-      }
-      return;
-    }
-  }
+  // Gitea lets only an admin dismiss, and counts only a reviewer's latest review.
+  if (gitea) return;
   try {
     const reviews = await paginate(`/pulls/${number}/reviews`);
     const stale = reviews.filter(
       (r) =>
-        ['CHANGES_REQUESTED', 'REQUEST_CHANGES', 'APPROVED'].includes(r.state) &&
+        ['CHANGES_REQUESTED', 'APPROVED'].includes(r.state) &&
         r.id !== own.id &&
         r.user?.login === own.user?.login &&
         (r.body ?? '').includes(MARKER)
     );
     for (const r of stale) {
       await api(`/pulls/${number}/reviews/${r.id}/dismissals`, {
-        method: platform === 'gitea' ? 'POST' : 'PUT',
-        quiet: platform === 'gitea',
+        method: 'PUT',
         body: JSON.stringify({ message: `Superseded by the review of ${head.slice(0, 7)}.` }),
       });
       console.log(`Dismissed ${r.state.toLowerCase().replace('_', '-')} review ${r.id}.`);
     }
   } catch (error) {
     console.log(`::warning::could not dismiss the previous review: ${escapeData(error.message)}`);
-    if (platform === 'gitea') return;
     console.log('A changes-requested review still blocks the merge, and an approval still counts, until someone dismisses it. On a protected branch the posting identity must be an admin or on the review-dismissal list.');
   }
 };
@@ -371,6 +279,7 @@ const counts = ['BLOCKER', 'HIGH', 'MEDIUM', 'LOW']
   .map(([s, n]) => `${n} ${s}`)
   .join(', ');
 const countLine = findings.length ? `${findings.length} finding(s): ${counts}.` : 'No findings.';
+const findingLines = findings.map((f) => `- **${f.severity}** \`${f.file}${f.line ? `:${f.line}` : ''}\` ${f.summary}`);
 
 try {
   if (!token || !repo || !Number.isInteger(number) || !head) {
@@ -447,8 +356,6 @@ try {
   console.log('The check still reports the score below; only the PR review is missing.');
   approveHint(error);
 }
-
-await postSummary();
 
 if (blocking.length === 0) {
   console.log(`Review found nothing at or above MEDIUM (${findings.length} finding(s) total).`);
