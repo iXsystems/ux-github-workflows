@@ -472,14 +472,15 @@ How it differs from the GitHub workflow:
   submits the verdict with the findings listed in its body; there is no
   separate summary comment.
 - There is no write-access gate. The action refuses a fork pull request.
-- Earlier verdicts are not dismissed. Gitea lets only an admin do that, and
-  counts only a reviewer's latest review.
+- A COMMENT verdict does not replace an earlier approval or request for
+  changes on Gitea, and only an admin can dismiss one, so the gate deletes its
+  own earlier ones instead.
 - The schema, rubric and gate come from the copy of this repository act_runner
   downloaded for the action, so they match the action's ref. There is no
   `tooling-ref`.
 - Each run uploads Claude's output stream and stderr as
-  `claude-review-<run id>` through `christopherhx/gitea-upload-artifact@v4`;
-  upstream `actions/upload-artifact@v4` refuses any server but github.com.
+  `claude-review-<run id>` through `christopherhx/gitea-upload-artifact`,
+  pinned to a commit; upstream `actions/upload-artifact@v4` refuses any server but github.com.
 - Claude Code's `--bare` ignores `CLAUDE_CODE_OAUTH_TOKEN`. With the OAuth token
   the action drops `--bare` and passes an empty `--setting-sources` with
   `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, so repository settings, hooks and

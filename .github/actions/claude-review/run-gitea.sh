@@ -9,6 +9,10 @@ die() { echo "::error::$1"; exit 1; }
 [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ] || die "refusing to review a fork pull request with this job's credentials."
 [ -f "$PROMPT_FILE" ] || die "prompt-file '$PROMPT_FILE' does not exist in $GITHUB_REPOSITORY."
 
+# Unexported, so claude and its tools inherit only the credential it needs.
+gitea_token=$GITEA_TOKEN oauth_token=$OAUTH_TOKEN api_key=$API_KEY
+unset GITEA_TOKEN OAUTH_TOKEN API_KEY
+
 # act_runner downloads this whole repository for the action. Checking it out
 # by name would ask the Gitea server for it.
 tooling=$(cd "$ACTION_PATH/../../../review" && pwd) || die "review/ is not in the action download."
@@ -29,14 +33,15 @@ export PATH="$HOME/.local/bin:$PATH"
 command -v claude >/dev/null || curl -fsSL https://claude.ai/install.sh | bash
 echo "Claude Code $(claude --version), gitea-mcp ${GITEA_MCP_VERSION}"
 
-# Outside the workspace, so the reviewer's Read tool does not find the token.
+# Outside the workspace and deleted after the run. Read can still reach it by
+# absolute path while claude runs.
 # pull_request_write is left out so the model cannot merge.
 mcp_config=${RUNNER_TEMP:-/tmp}/claude-review-mcp.json
 (umask 077; cat > "$mcp_config") <<EOF
 {"mcpServers": {"gitea": {
   "command": "$PWD/$work/gitea-mcp",
   "args": ["-t", "stdio", "--tools", "pull_request_read,issue_read,pull_request_review_write"],
-  "env": {"GITEA_HOST": "$GITHUB_SERVER_URL", "GITEA_ACCESS_TOKEN": "$GITEA_TOKEN"}
+  "env": {"GITEA_HOST": "$GITHUB_SERVER_URL", "GITEA_ACCESS_TOKEN": "$gitea_token"}
 }}}
 EOF
 
@@ -91,13 +96,13 @@ args=(
   --allowedTools "$tools"
   --no-session-persistence
 )
-if [ -n "$OAUTH_TOKEN" ]; then
+if [ -n "$oauth_token" ]; then
   # --bare never reads CLAUDE_CODE_OAUTH_TOKEN, so isolate this run without it.
-  export CLAUDE_CODE_OAUTH_TOKEN=$OAUTH_TOKEN CLAUDE_CODE_DISABLE_CLAUDE_MDS=1
+  export CLAUDE_CODE_OAUTH_TOKEN=$oauth_token CLAUDE_CODE_DISABLE_CLAUDE_MDS=1
   unset ANTHROPIC_API_KEY
   args+=(--setting-sources '')
 else
-  export ANTHROPIC_API_KEY=$API_KEY
+  export ANTHROPIC_API_KEY=$api_key
   unset CLAUDE_CODE_OAUTH_TOKEN
   args+=(--bare)
 fi
@@ -121,4 +126,4 @@ if [ "$status" -ne 0 ]; then
   tail -c 4000 "$log/claude.err"
 fi
 
-PLATFORM=gitea FINDINGS=$findings GH_TOKEN=$GITEA_TOKEN exec node "$tooling/submit-verdict.mjs"
+PLATFORM=gitea FINDINGS=$findings GH_TOKEN=$gitea_token exec node "$tooling/submit-verdict.mjs"

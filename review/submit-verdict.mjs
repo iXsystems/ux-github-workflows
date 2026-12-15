@@ -238,18 +238,24 @@ const submit = async (event, lines) => {
  * turn a clean review into a red check.
  */
 const dismissOwnStateReviews = async (own) => {
-  // Gitea lets only an admin dismiss, and counts only a reviewer's latest review.
-  if (gitea) return;
   try {
     const reviews = await paginate(`/pulls/${number}/reviews`);
     const stale = reviews.filter(
       (r) =>
-        ['CHANGES_REQUESTED', 'APPROVED'].includes(r.state) &&
+        ['CHANGES_REQUESTED', 'REQUEST_CHANGES', 'APPROVED'].includes(r.state) &&
         r.id !== own.id &&
         r.user?.login === own.user?.login &&
         (r.body ?? '').includes(MARKER)
     );
     for (const r of stale) {
+      // Gitea lets only an admin dismiss, but a reviewer may delete their own
+      // review. Deleting one makes the reviewer's previous one official again,
+      // so every stale one goes.
+      if (gitea) {
+        await api(`/pulls/${number}/reviews/${r.id}`, { method: 'DELETE' });
+        console.log(`Deleted ${r.state.toLowerCase()} review ${r.id}.`);
+        continue;
+      }
       await api(`/pulls/${number}/reviews/${r.id}/dismissals`, {
         method: 'PUT',
         body: JSON.stringify({ message: `Superseded by the review of ${head.slice(0, 7)}.` }),
@@ -258,6 +264,7 @@ const dismissOwnStateReviews = async (own) => {
     }
   } catch (error) {
     console.log(`::warning::could not dismiss the previous review: ${escapeData(error.message)}`);
+    if (gitea) return;
     console.log('A changes-requested review still blocks the merge, and an approval still counts, until someone dismisses it. On a protected branch the posting identity must be an admin or on the review-dismissal list.');
   }
 };

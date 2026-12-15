@@ -98,9 +98,10 @@ runs:
       run: bash "$ACTION_PATH/run-gitea.sh"
 
     # Upstream actions/upload-artifact@v4 refuses any server but github.com.
+    # Pinned: this fork's v4 is a branch.
     - name: Upload the review log
       if: always() && steps.skip.outputs.skip != 'true'
-      uses: https://github.com/christopherhx/gitea-upload-artifact@v4
+      uses: https://github.com/christopherhx/gitea-upload-artifact@81f940d004763f986ba3582c007fd842dd5cb0d7 # v4
       with:
         name: claude-review-${{ github.run_id }}
         path: claude-review-log/
