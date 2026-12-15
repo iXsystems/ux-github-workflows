@@ -85,21 +85,23 @@ install_gitea_mcp() {
 }
 
 install_claude() {
-  if command -v claude >/dev/null 2>&1; then
-    return
-  fi
-  curl -fsSL https://claude.ai/install.sh | bash || true
+  # The native installer puts the binary in ~/.local/bin and warns when that
+  # directory is not already on PATH. The job's shell does not source a profile.
   export PATH="$HOME/.local/bin:$PATH"
   if ! command -v claude >/dev/null 2>&1; then
-    npm install -g @anthropic-ai/claude-code
+    curl -fsSL https://claude.ai/install.sh | bash || true
+    export PATH="$HOME/.local/bin:$PATH"
+    if ! command -v claude >/dev/null 2>&1; then
+      npm install -g @anthropic-ai/claude-code
+    fi
   fi
-  command -v claude >/dev/null 2>&1 || die "Claude Code CLI is not on PATH after the installer and npm."
+  claude_bin=$(command -v claude) || die "Claude Code CLI is not on PATH after the installer and npm."
 }
 
 install_node
 install_gitea_mcp
 install_claude
-echo "Claude Code: $(claude --version 2>/dev/null || echo unknown)"
+echo "Claude Code: $("$claude_bin" --version 2>/dev/null || echo unknown) ($claude_bin)"
 
 # The token stays in the MCP process environment. It is not a CLI argument,
 # so it does not show up in the process list as a flag.
@@ -205,32 +207,44 @@ EOF
   cat "$tooling/review/rubric.md"
 } > .claude-review/prompt.md
 
+# --bare (Claude Code 2.1) forces ANTHROPIC_API_KEY or apiKeyHelper and never
+# reads CLAUDE_CODE_OAUTH_TOKEN. The OAuth path drops it and keeps the
+# isolation another way: no user/project/local settings (so no repo hooks),
+# no CLAUDE.md auto-discovery, no session on disk, and only the MCP config
+# passed here. --safe-mode would also skip CLAUDE.md, but it ignores
+# --mcp-config, which drops gitea-mcp. --json-schema is valid with
+# --output-format json on 2.1 and asks for structured_output.
+claude_args=(
+  --strict-mcp-config
+  --permission-mode dontAsk
+  --no-session-persistence
+  --model "$MODEL"
+  --output-format json
+  --json-schema "$schema"
+  --allowedTools "$tools"
+  --mcp-config .claude-review/mcp.json
+)
 if [ -n "$OAUTH_TOKEN" ]; then
   export CLAUDE_CODE_OAUTH_TOKEN="$OAUTH_TOKEN"
   unset ANTHROPIC_API_KEY || true
+  unset CLAUDE_CODE_SIMPLE || true
+  export CLAUDE_CODE_DISABLE_CLAUDE_MDS=1
+  claude_args+=(--setting-sources '')
+  echo "Claude auth: CLAUDE_CODE_OAUTH_TOKEN (subscription). --bare is off so the token is read."
 else
   export ANTHROPIC_API_KEY="$API_KEY"
   unset CLAUDE_CODE_OAUTH_TOKEN || true
+  unset CLAUDE_CODE_DISABLE_CLAUDE_MDS || true
+  claude_args+=(--bare)
+  echo "Claude auth: ANTHROPIC_API_KEY. --bare is on."
 fi
 
 out=.claude-review/claude.json
 err=.claude-review/claude.err
 set +e
-claude --bare --strict-mcp-config \
-  --permission-mode dontAsk \
-  --model "$MODEL" \
-  --output-format json \
-  --json-schema "$schema" \
-  --allowedTools "$tools" \
-  --mcp-config .claude-review/mcp.json \
-  -p "$(cat .claude-review/prompt.md)" \
-  > "$out" 2> "$err"
+"$claude_bin" "${claude_args[@]}" -p "$(cat .claude-review/prompt.md)" > "$out" 2> "$err"
 claude_status=$?
 set -e
-if [ "$claude_status" -ne 0 ]; then
-  echo "::warning::Claude Code exited $claude_status"
-  echo "$(redact "$(tail -c 4000 "$err" || true)")"
-fi
 
 node --input-type=module <<'NODE'
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -240,17 +254,45 @@ if (raw) {
   try {
     parsed = JSON.parse(raw);
   } catch {
-    const objs = raw.split('\n').filter(Boolean).map((line) => JSON.parse(line));
-    parsed = objs.findLast((item) => item?.type === 'result') ?? objs.at(-1);
+    const objs = [];
+    for (const line of raw.split('\n')) {
+      if (!line) continue;
+      try {
+        objs.push(JSON.parse(line));
+      } catch {
+        // A non-JSON line is still printed from the raw stdout below.
+      }
+    }
+    parsed = objs.findLast((item) => item?.type === 'result') ?? objs.at(-1) ?? null;
   }
 }
 const structured = parsed?.structured_output ?? null;
+const message = parsed?.result ?? parsed?.error ?? '';
 writeFileSync('.claude-review/findings.json', structured ? JSON.stringify(structured) : '');
 writeFileSync('.claude-review/execution.json', JSON.stringify(parsed ? [parsed] : []));
+writeFileSync('.claude-review/claude-message.txt', typeof message === 'string' ? message : JSON.stringify(message));
 if (!structured) {
   console.log('Claude Code returned no structured_output.');
 }
 NODE
+
+if [ "$claude_status" -ne 0 ] || [ ! -s .claude-review/findings.json ]; then
+  echo "::warning::Claude Code exited $claude_status"
+  message=$(redact "$(head -c 2000 .claude-review/claude-message.txt || true)")
+  if [ -n "$message" ]; then
+    echo "Claude result: $message"
+  fi
+  stderr=$(redact "$(head -c 4000 "$err" || true)")
+  stdout=$(redact "$(head -c 4000 "$out" || true)")
+  if [ -n "$stderr" ]; then
+    echo "Claude stderr:"
+    printf '%s\n' "$stderr"
+  fi
+  if [ -n "$stdout" ]; then
+    echo "Claude stdout:"
+    printf '%s\n' "$stdout"
+  fi
+fi
 
 export PLATFORM=gitea
 export FINDINGS

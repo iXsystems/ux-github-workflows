@@ -474,9 +474,12 @@ GitHub workflow's steps are unchanged.
 
 What the action runs:
 
-- Claude Code CLI, headless (`--bare`, `--strict-mcp-config`,
-  `--permission-mode dontAsk`), so a pull request's own `.mcp.json` and hooks
-  are not loaded.
+- Claude Code CLI, headless (`--strict-mcp-config`, `--permission-mode dontAsk`,
+  `--no-session-persistence`). `--bare` is only used for the API key: on
+  Claude Code 2.1 it ignores `CLAUDE_CODE_OAUTH_TOKEN`. The OAuth path sets
+  that variable, passes an empty `--setting-sources` so repo hooks are not
+  loaded, and sets `CLAUDE_CODE_DISABLE_CLAUDE_MDS`. `--safe-mode` is not
+  used, because it drops servers passed to `--mcp-config`.
 - `gitea-mcp` (default release `v1.13.0`, downloaded in the job; the runner
   image does not have it). Tools are limited to reading the pull request,
   creating one review of inline comments, and adding or editing an issue
