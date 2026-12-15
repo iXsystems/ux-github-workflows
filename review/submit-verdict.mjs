@@ -78,7 +78,9 @@ const api = async (path, init) => {
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
-    throw new Error(`${init?.method ?? 'GET'} ${path} -> HTTP ${res.status} ${detail.slice(0, 300)}`);
+    const clipped = detail.replace(/\s+/g, ' ').slice(0, 2000);
+    console.log(`::warning::${init?.method ?? 'GET'} ${path} -> HTTP ${res.status} ${escapeData(clipped)}`);
+    throw new Error(`${init?.method ?? 'GET'} ${path} -> HTTP ${res.status} ${clipped}`);
   }
   return res.status === 204 ? null : res.json();
 };
@@ -221,15 +223,91 @@ const pathReasons = async () => {
   return reasons;
 };
 
+// Gitea's JSON field is new_position, and the server treats it as the line
+// number in the new file (modules/structs.CreatePullReviewComment.NewLineNum).
+// A missing or non-positive line is rejected for the whole review, so those
+// findings stay in the summary only. The model is not asked to post: gitea-mcp
+// v1.13.0 can create a review from new_line_num, and this run's review had none.
+const giteaComments = () => {
+  if (platform !== 'gitea') return [];
+  const comments = [];
+  for (const f of findings) {
+    const line = f.line;
+    if (!f.file || !Number.isInteger(line) || line < 1) {
+      console.log(`No inline comment for ${f.severity} ${f.file || '(no file)'}: it has no line.`);
+      continue;
+    }
+    comments.push({
+      path: String(f.file).replace(/^\//, ''),
+      body: `${f.severity}: ${f.summary}`,
+      new_position: line,
+    });
+  }
+  return comments;
+};
+
+const SUMMARY = '<!-- claude-review-summary -->';
+
+const summaryBody = () => {
+  const items = findings.map((f) => {
+    const where = f.file ? `\`${f.file}${Number.isInteger(f.line) ? `:${f.line}` : ''}\`` : '(no file)';
+    return `- **${f.severity}** ${where} ${f.summary}`;
+  });
+  return [SUMMARY, '', countLine, '', ...(items.length ? items : ['No findings.'])].join('\n');
+};
+
+/** One summary comment, edited in place, same marker the GitHub reviewer uses. */
+const postSummary = async () => {
+  if (platform !== 'gitea') return;
+  const body = summaryBody();
+  try {
+    const comments = await paginate(`/issues/${number}/comments`);
+    const existing = comments.find((c) => (c.body ?? '').includes(SUMMARY));
+    if (existing) {
+      await api(`/issues/comments/${existing.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ body }),
+      });
+      console.log(`Updated summary comment ${existing.id}.`);
+    } else {
+      const created = await api(`/issues/${number}/comments`, {
+        method: 'POST',
+        body: JSON.stringify({ body }),
+      });
+      console.log(`Posted summary comment ${created.id}.`);
+    }
+  } catch (error) {
+    console.log(`::warning::could not post the summary comment: ${escapeData(error.message)}`);
+  }
+};
+
 /** Returns the review GitHub created, whose `user` is this run's identity. */
 const submit = async (event, lines) => {
   const wireEvent = platform === 'gitea' && event === 'APPROVE' ? 'APPROVED' : event;
-  const review = await api(`/pulls/${number}/reviews`, {
-    method: 'POST',
-    body: JSON.stringify({ commit_id: head, event: wireEvent, body: [...lines, '', MARKER].join('\n') }),
-  });
-  console.log(`Submitted a ${event} review for ${head.slice(0, 7)} as ${review.user?.login}.`);
-  return review;
+  const payload = { commit_id: head, event: wireEvent, body: [...lines, '', MARKER].join('\n') };
+  const comments = giteaComments();
+  if (comments.length) payload.comments = comments;
+  try {
+    const review = await api(`/pulls/${number}/reviews`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    console.log(`Submitted a ${event} review for ${head.slice(0, 7)} as ${review.user?.login} with ${comments.length} inline comment(s).`);
+    return review;
+  } catch (error) {
+    // A timeout or a dropped connection may have created the review. Only a
+    // response that refused the body is safe to post again, without comments.
+    if (!comments.length || !/HTTP \d+/.test(error.message)) throw error;
+    console.log(`::warning::the review with inline comments was refused: ${escapeData(error.message)}`);
+    console.log('Posting the verdict again without inline comments.');
+    delete payload.comments;
+    const review = await api(`/pulls/${number}/reviews`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    console.log(`Submitted a ${event} review for ${head.slice(0, 7)} as ${review.user?.login} with no inline comments.`);
+    return review;
+  }
 };
 
 /**
@@ -360,6 +438,8 @@ try {
   console.log('The check still reports the score below; only the PR review is missing.');
   approveHint(error);
 }
+
+await postSummary();
 
 if (blocking.length === 0) {
   console.log(`Review found nothing at or above MEDIUM (${findings.length} finding(s) total).`);

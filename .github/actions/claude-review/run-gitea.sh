@@ -123,12 +123,11 @@ const config = {
       command: `${process.cwd()}/.claude-review/gitea-mcp`,
       args: [
         '-t', 'stdio',
-        // Old names enable only that method of the consolidated tool, so the
-        // model can read the pull request, post one review of inline comments,
-        // and add or edit a comment. It cannot merge, delete a review, or
-        // change labels.
+        // Read only. submit-verdict.mjs posts the review, the inline comments
+        // and the summary. A second review from the model would duplicate them,
+        // and these names cannot merge, dismiss a review, or change labels.
         '--tools',
-        'pull_request_read,create_pull_request_review,issue_read,add_comment,update_comment',
+        'pull_request_read,issue_read',
       ],
       env: {
         GITEA_HOST: host,
@@ -143,7 +142,7 @@ NODE
 
 schema=$(node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))))' "$tooling/review/schema.json")
 
-tools='Read,Grep,Glob,Bash(git log:*),Bash(git blame:*),Bash(git show:*),Bash(git diff:*),mcp__gitea__pull_request_read,mcp__gitea__pull_request_review_write,mcp__gitea__issue_read,mcp__gitea__issue_write'
+tools='Read,Grep,Glob,Bash(git log:*),Bash(git blame:*),Bash(git show:*),Bash(git diff:*),mcp__gitea__pull_request_read,mcp__gitea__issue_read'
 if [ -n "$EXTRA_ALLOWED_TOOLS" ]; then
   tools="${tools},${EXTRA_ALLOWED_TOOLS}"
 fi
@@ -168,27 +167,12 @@ thread. Neither case removes a finding from the structured output. While a
 finding is still true it stays in that list at its own severity: the gate
 scores that list and nothing else.
 
-Put each finding that has a file and line on that line. Post them as one
-review, pull_request_review_write method create (the tool may be advertised
-under that name even though only create is enabled), with:
-- owner and repo from ${REPOSITORY}
-- pull_number ${PR_NUMBER}
-- commit_id ${HEAD_SHA}
-- state COMMENT
-- comments: path, body, new_line_num for a line in the new file (old_line_num
-  for a deleted line)
-
-state must be COMMENT. Do not send APPROVED or REQUEST_CHANGES. The gate
-submits that verdict from your structured output, and a second verdict from
-you would disagree with the check.
-
-Also post one summary comment on the pull request (it is an issue). Look for
-an existing comment whose body contains \`<!-- claude-review-summary -->\`.
-update_comment that one. Otherwise add_comment. Start the body with that
-marker so the next run edits it instead of adding another. The summary opens
-with the count by severity from the rubric, then the findings. The same
-findings appear in the comment and in the structured output, at the same
-severity.
+Do not post a review, an inline comment, or an issue comment. You have no
+tool that can. The gate posts them from your structured output: one inline
+comment on each finding that has a file and a line, the verdict review, and
+one summary comment. A comment you posted as well would be a second copy.
+Give every finding a file and a line when the diff has a line for it. The
+line is the line number in the new file.
 
 \`.claude-review/\` is tooling this job wrote. Do not review it.
 

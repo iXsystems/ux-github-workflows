@@ -481,16 +481,17 @@ What the action runs:
   loaded, and sets `CLAUDE_CODE_DISABLE_CLAUDE_MDS`. `--safe-mode` is not
   used, because it drops servers passed to `--mcp-config`.
 - `gitea-mcp` (default release `v1.13.0`, downloaded in the job; the runner
-  image does not have it). Tools are limited to reading the pull request,
-  creating one review of inline comments, and adding or editing an issue
-  comment. The binary is the Linux build for the runner arch from
-  `https://gitea.com/gitea/gitea-mcp/releases`. Docker is not required.
+  image does not have it). Tools are limited to reading the pull request
+  and its comments. The gate posts the review. The binary is the Linux build
+  for the runner arch from `https://gitea.com/gitea/gitea-mcp/releases`.
+  Docker is not required.
 - Node 22 if the image's Node is older than 20, because `submit-verdict.mjs`
   uses `findLast`. Node is downloaded from nodejs.org into the workspace.
 - The same `review/schema.json`, `review/rubric.md` and `review/submit-verdict.mjs`.
   The script posts the verdict to `GITHUB_API_URL` when `PLATFORM=gitea`.
-  Gitea's approve event is `APPROVED`. The model is told to post inline
-  comments as a `COMMENT` review only, so it cannot disagree with the gate.
+  Gitea's approve event is `APPROVED`. The gate posts the inline comments
+  in that review (`new_position` is the line in the new file) and one summary
+  issue comment. The model is not given a tool that posts.
 
 Secrets and variables, on the Gitea repository's Actions settings:
 
