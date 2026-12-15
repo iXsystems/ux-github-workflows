@@ -214,14 +214,17 @@ EOF
 # no CLAUDE.md auto-discovery, no session on disk, and only the MCP config
 # passed here. --safe-mode would also skip CLAUDE.md, but it ignores
 # --mcp-config, which drops gitea-mcp. --json-schema works with --print on
-# 2.1. stream-json keeps the result message's structured_output and also
-# records each tool call. --debug mcp writes the MCP traffic to a file.
+# 2.1. stream-json is one JSON event per line; with --print it refuses to
+# start unless --verbose is set. The result event carries structured_output,
+# and tool_use / tool_result events are the MCP transcript. --debug mcp
+# writes the MCP traffic to a file.
 claude_args=(
   --strict-mcp-config
   --permission-mode dontAsk
   --no-session-persistence
   --model "$MODEL"
   --output-format stream-json
+  --verbose
   --json-schema "$schema"
   --debug mcp
   --debug-file .claude-review/claude-debug.log
@@ -266,24 +269,22 @@ const read = (path) => {
     return '';
   }
 };
-const raw = read('.claude-review/claude.json').trim();
-let objs = [];
-if (raw) {
+const raw = read('.claude-review/claude.json');
+// stream-json is one event per line. Parsing the whole stdout as one JSON
+// value would miss every event after the first, or treat a non-result event
+// as the review.
+const events = [];
+for (const line of raw.split('\n')) {
+  const trimmed = line.trim();
+  if (!trimmed) continue;
   try {
-    const one = JSON.parse(raw);
-    objs = Array.isArray(one) ? one : [one];
+    const event = JSON.parse(trimmed);
+    if (event && typeof event === 'object') events.push(event);
   } catch {
-    for (const line of raw.split('\n')) {
-      if (!line) continue;
-      try {
-        objs.push(JSON.parse(line));
-      } catch {
-        // A non-JSON line stays in the raw stdout artifact.
-      }
-    }
+    // A non-JSON line stays in the raw stdout artifact.
   }
 }
-const parsed = objs.findLast((item) => item?.type === 'result') ?? objs.at(-1) ?? null;
+const parsed = events.findLast((item) => item?.type === 'result') ?? null;
 const structured = parsed?.structured_output ?? null;
 const message = parsed?.result ?? parsed?.error ?? '';
 writeFileSync('.claude-review/findings.json', structured ? JSON.stringify(structured) : '');
@@ -298,7 +299,7 @@ const textOf = (content) => {
 };
 const calls = [];
 const requests = new Map();
-for (const item of objs) {
+for (const item of events) {
   const blocks = [];
   if (Array.isArray(item?.message?.content)) blocks.push(...item.message.content);
   if (item?.type === 'tool_use' || item?.type === 'tool_result') blocks.push(item);
