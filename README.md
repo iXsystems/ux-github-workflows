@@ -429,6 +429,90 @@ unrelated string literals and renaming one alone is silent at run time — which
 is how the `prompt-file` reference stayed wrong for the whole life of the
 workflow with no run reporting it.
 
+### Gitea
+
+Gitea Actions cannot call this reusable workflow. From Gitea 1.27 a
+`workflow_call` `uses:` resolves only to a repository on the same Gitea
+instance (an absolute URL has to point at that instance too). `connect/cui`'s
+Gitea is 28.4.0, which has that rule, so a `uses:` of this file on github.com
+never starts.
+
+Gitea callers use the composite action instead. Actions still download from
+github.com by full URL, which is how the rest of cui's Gitea workflows fetch
+`actions/checkout`.
+
+```yaml
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: https://github.com/iXsystems/ux-github-workflows/.github/actions/claude-review@master
+        with:
+          prompt-file: .claude/ci-review-prompt.md
+          approve-when-clean: true
+          human-review-paths: |
+            .github/
+          # Same two secrets the GitHub workflow maps. The token wins when set.
+          claude-code-oauth-token: ${{ secrets.UX_CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic-api-key: ${{ secrets.CLAUDE_API_KEY }}
+          # Optional. Empty uses the job token.
+          gitea-token: ${{ secrets.GITEA_REVIEW_TOKEN }}
+          # Pin to the same ref as the action while that ref is not master.
+          tooling-ref: master
+```
+
+`platform` defaults to `auto`: `GITEA_ACTIONS=true`, or any `github.server_url`
+other than `https://github.com`, selects Gitea. `platform: github` is rejected
+by the action so a GitHub repository cannot grow a second review path. The
+GitHub workflow's steps are unchanged.
+
+What the action runs:
+
+- Claude Code CLI, headless (`--bare`, `--strict-mcp-config`,
+  `--permission-mode dontAsk`), so a pull request's own `.mcp.json` and hooks
+  are not loaded.
+- `gitea-mcp` (default release `v1.13.0`, downloaded in the job; the runner
+  image does not have it). Tools are limited to reading the pull request,
+  creating one review of inline comments, and adding or editing an issue
+  comment. The binary is the Linux build for the runner arch from
+  `https://gitea.com/gitea/gitea-mcp/releases`. Docker is not required.
+- Node 22 if the image's Node is older than 20, because `submit-verdict.mjs`
+  uses `findLast`. Node is downloaded from nodejs.org into the workspace.
+- The same `review/schema.json`, `review/rubric.md` and `review/submit-verdict.mjs`.
+  The script posts the verdict to `GITHUB_API_URL` when `PLATFORM=gitea`.
+  Gitea's approve event is `APPROVED`. The model is told to post inline
+  comments as a `COMMENT` review only, so it cannot disagree with the gate.
+
+Secrets and variables, on the Gitea repository's Actions settings:
+
+| Name | Kind | Required | What it holds |
+|---|---|---|---|
+| `UX_CLAUDE_CODE_OAUTH_TOKEN` | Secret | One of these two | Claude Code OAuth token (`claude setup-token`). Same secret the GitHub workflow prefers. |
+| `CLAUDE_API_KEY` | Secret | One of these two | Anthropic API key. Used only when the OAuth token is unset or empty. Same name as on GitHub. |
+| `GITEA_REVIEW_TOKEN` | Secret | No | Gitea access token with `write:repository`, for a user who may review the repository and who does not open the pull requests under review. Gitea refuses an approval or a request for changes from the pull request's author. Leave unset to use the automatic job token (`GITHUB_TOKEN`, which is `GITEA_TOKEN`). `write:issue` can comment and cannot submit a review. |
+| `CLAUDE_REVIEW_MODEL` | — | No | Not a variable of this action. Pass `model:` in the workflow to override `claude-opus-5-5`. |
+
+The runner needs outbound HTTPS to `github.com` (the action, the tooling
+checkout, Node), `gitea.com` (the MCP binary), `claude.ai` (the CLI installer)
+and `api.anthropic.com` (the review). It does not need Node, the Claude CLI or
+gitea-mcp preinstalled. The job holds its runner for the whole agent session,
+including those downloads. On a runner with one slot, everything else queues
+behind that wait. The caller's job `timeout-minutes` is the cap; the GitHub
+workflow uses 20.
+
+`tooling-ref` must be the ref that contains this Gitea support. A caller that
+pins the action to a branch and leaves `tooling-ref` at `master` scores the
+review with master's `submit-verdict.mjs`, which does not know `PLATFORM=gitea`
+until this change is on `master`. Pass the same ref for both until then.
+
 ## Actions
 
 ### `.github/actions/prepare`

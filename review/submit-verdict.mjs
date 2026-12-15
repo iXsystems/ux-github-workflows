@@ -43,6 +43,9 @@ const token = env('GH_TOKEN');
 const repo = env('GITHUB_REPOSITORY');
 const number = Number(env('PR_NUMBER'));
 const head = env('HEAD_SHA');
+// Unset on GitHub. The Gitea action sets it and posts to GITHUB_API_URL, which
+// that runner points at the Gitea API. Gitea's approve event is APPROVED.
+const platform = env('PLATFORM');
 const approveWhenClean = env('APPROVE_WHEN_CLEAN') === 'true';
 const humanReviewPaths = env('HUMAN_REVIEW_PATHS')
   .split('\n')
@@ -55,8 +58,15 @@ for (const p of humanReviewPaths) {
   }
 }
 
+const apiRoot = () => {
+  if (platform !== 'gitea') return `https://api.github.com/repos/${repo}`;
+  const root = env('GITHUB_API_URL').replace(/\/$/, '');
+  if (!root) throw new Error('PLATFORM=gitea requires GITHUB_API_URL');
+  return `${root}/repos/${repo}`;
+};
+
 const api = async (path, init) => {
-  const res = await fetch(`https://api.github.com/repos/${repo}${path}`, {
+  const res = await fetch(`${apiRoot()}${path}`, {
     signal: AbortSignal.timeout(15_000),
     ...init,
     headers: {
@@ -102,6 +112,15 @@ const terminalApiError = () => {
 /** Anything that is not a clean, parseable result is a failure, never a pass. */
 const raw = env('FINDINGS');
 if (!raw) {
+  if (platform === 'gitea') {
+    console.log('::error::the review produced no structured output');
+    console.log(
+      'The Gitea reviewer did not return JSON matching the schema, so this fails ' +
+      'closed. Check the Claude Code step above: a missing credential, a gitea-mcp ' +
+      'that did not start, or the job timeout.'
+    );
+    process.exit(1);
+  }
   const apiError = terminalApiError();
   if (apiError) {
     console.log(`::error::the review never ran — ${escapeData(apiError)}`);
@@ -204,9 +223,10 @@ const pathReasons = async () => {
 
 /** Returns the review GitHub created, whose `user` is this run's identity. */
 const submit = async (event, lines) => {
+  const wireEvent = platform === 'gitea' && event === 'APPROVE' ? 'APPROVED' : event;
   const review = await api(`/pulls/${number}/reviews`, {
     method: 'POST',
-    body: JSON.stringify({ commit_id: head, event, body: [...lines, '', MARKER].join('\n') }),
+    body: JSON.stringify({ commit_id: head, event: wireEvent, body: [...lines, '', MARKER].join('\n') }),
   });
   console.log(`Submitted a ${event} review for ${head.slice(0, 7)} as ${review.user?.login}.`);
   return review;
@@ -229,14 +249,14 @@ const dismissOwnStateReviews = async (own) => {
     const reviews = await paginate(`/pulls/${number}/reviews`);
     const stale = reviews.filter(
       (r) =>
-        ['CHANGES_REQUESTED', 'APPROVED'].includes(r.state) &&
+        ['CHANGES_REQUESTED', 'REQUEST_CHANGES', 'APPROVED'].includes(r.state) &&
         r.id !== own.id &&
         r.user?.login === own.user?.login &&
         (r.body ?? '').includes(MARKER)
     );
     for (const r of stale) {
       await api(`/pulls/${number}/reviews/${r.id}/dismissals`, {
-        method: 'PUT',
+        method: platform === 'gitea' ? 'POST' : 'PUT',
         body: JSON.stringify({ message: `Superseded by the review of ${head.slice(0, 7)}.` }),
       });
       console.log(`Dismissed ${r.state.toLowerCase().replace('_', '-')} review ${r.id}.`);
