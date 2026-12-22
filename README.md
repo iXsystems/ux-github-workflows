@@ -369,7 +369,8 @@ Claude app. A `pull_request` from a fork is not a gap: it gets no secrets, so
 the auth check stops it before anything posts. If the repo sends secrets to
 fork PRs, the action skips them (its `allow_fork_prs` input is off by default)
 and the gate fails on the empty output. Either way a fork's pull request is not
-reviewed and the check is red.
+reviewed, and the check is red if the job starts. By default it does not start
+for an author without write access: the job is skipped, which reports green.
 
 Whether a failed job blocks a merge is branch protection, set per repo. That is
 the reversible half of the decision, and adopting this workflow does not make it

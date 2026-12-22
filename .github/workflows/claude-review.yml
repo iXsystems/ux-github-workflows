@@ -460,7 +460,9 @@ jobs:
           # gap here: on `pull_request` it gets no secrets, so the auth check
           # above stops it before this step. If the repo sends secrets to fork
           # PRs, the action skips them — `allow_fork_prs` is off — and the gate
-          # below fails on the empty output. Either way: no review, red check.)
+          # below fails on the empty output. Either way: no review, and a red
+          # check if this job starts. For an author without write access it is
+          # skipped by default, which reports green.)
           github_token: ${{ secrets.github-token || github.token }}
           # No track_progress: it forces tag mode, which overrides allowedTools
           # with a fixed list that cannot emit structured output, so
