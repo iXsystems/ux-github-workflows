@@ -366,8 +366,10 @@ early, so the exchange never happens. GitHub has already scoped that token to
 the job's `permissions:` block, which is where the equivalent restriction
 belongs. The cost: comments come from `github-actions[bot]` rather than the
 Claude app. A `pull_request` from a fork is not a gap: it gets no secrets, so
-the auth check stops it before anything posts — unless the repo sends secrets
-to fork PRs, in which case `GITHUB_TOKEN` is read-only there and posting fails.
+the auth check stops it before anything posts. If the repo sends secrets to
+fork PRs, the action skips them (its `allow_fork_prs` input is off by default)
+and the gate fails on the empty output. Either way a fork's pull request is not
+reviewed and the check is red.
 
 Whether a failed job blocks a merge is branch protection, set per repo. That is
 the reversible half of the decision, and adopting this workflow does not make it
