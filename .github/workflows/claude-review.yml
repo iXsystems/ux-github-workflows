@@ -101,7 +101,9 @@ on:
           repo code (make, go generate, package scripts) runs PR-controlled
           code next to this job's write token — or the github-token secret,
           which reaches every repository it was granted — allow that
-          knowingly.
+          knowingly. On a PR whose author is a bot or lacks write access,
+          the action denies such commands (go, npm, yarn, make and similar)
+          even when listed here, and the review runs without them.
         type: string
         default: ''
       approve-when-clean:
