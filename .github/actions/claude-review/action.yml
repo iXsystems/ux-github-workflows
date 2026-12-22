@@ -9,7 +9,7 @@ inputs:
   model:
     description: 'Model passed to the Claude Code CLI.'
     required: false
-    default: 'claude-opus-5-5'
+    default: 'claude-opus-5-6'
   prompt-file:
     description: 'Repo-relative path to the caller guidelines. The shared rubric is appended after it.'
     required: false

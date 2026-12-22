@@ -194,13 +194,13 @@ either, so granting it in a caller has no effect on the token the job runs with.
 
 | Input | Default | Notes |
 |---|---|---|
-| `model` | `claude-opus-5-5` | Passed through `claude_args` |
+| `model` | `claude-opus-5-6` | Passed through `claude_args` |
 | `prompt-file` | `.claude/review-prompt.md` | The repo's own guidelines |
 | `require-write-access` | `true` | Calls `check-member.yml`. Keep it on — it is what stops a drive-by PR spending tokens |
 | `skip-label` | `skip-claude` | Skips the review and the gate. Does not clear a changes-requested review an earlier run posted; a person dismisses that in the PR |
 | `timeout-minutes` | `20` | |
 | `fetch-depth` | `10` | Must cover the PR range |
-| `extra-allowed-tools` | `''` | Comma-separated permission rules appended to the reviewer's `--allowedTools`, e.g. `Bash(go vet:*)`. Empty by default on purpose: anything that executes repo code runs PR-controlled code next to the job's write token, so each repo opts in as its own recorded decision |
+| `extra-allowed-tools` | `''` | Comma-separated permission rules appended to the reviewer's `--allowedTools`, e.g. `Bash(go vet:*)`. Empty by default on purpose: anything that executes repo code runs PR-controlled code next to the job's write token, so each repo opts in as its own recorded decision. On a PR whose author is a bot or lacks write access, the action denies such commands (`go`, `npm`, `yarn`, `make` and similar) even when listed here, and the review runs without them |
 | `approve-when-clean` | `true` | Submit an APPROVE review when nothing blocks and no human review is needed. Set `false` to get a COMMENT saying it would have approved instead, to watch the calls before they count |
 | `human-review-paths` | `''` | Newline-separated globs, gitignore rules: `*`, `**`, `?`; a name with no slash (trailing one aside) matches at any depth, one with a slash is root-anchored, a directory match covers everything beneath it; no `!`, leading `/`, brackets or braces; `#` lines ignored. A PR touching a match always gets the needs-a-human COMMENT, whatever the reviewer decided |
 | `tooling-ref` | `master` | Ref this repo's `review/` assets come from; see below |
@@ -366,8 +366,11 @@ early, so the exchange never happens. GitHub has already scoped that token to
 the job's `permissions:` block, which is where the equivalent restriction
 belongs. The cost: comments come from `github-actions[bot]` rather than the
 Claude app. A `pull_request` from a fork is not a gap: it gets no secrets, so
-the auth check stops it before anything posts — unless the repo sends secrets
-to fork PRs, in which case `GITHUB_TOKEN` is read-only there and posting fails.
+the auth check stops it before anything posts. If the repo sends secrets to
+fork PRs, the action skips them (its `allow_fork_prs` input is off by default)
+and the gate fails on the empty output. Either way a fork's pull request is not
+reviewed, and the check is red if the job starts. By default it does not start
+for an author without write access: the job is skipped, which reports green.
 
 Whether a failed job blocks a merge is branch protection, set per repo. That is
 the reversible half of the decision, and adopting this workflow does not make it
